@@ -2,6 +2,10 @@
 #include "ui_mainwindow.h"
 #include <QDebug>
 #include <QDateTime>
+#include <QAction>
+#include <QToolBar>
+#include <QFileDialog>
+#include <QFile>
 #include <cmath>
 
 MainWindow::MainWindow(QWidget *parent)
@@ -59,6 +63,11 @@ MainWindow::MainWindow(QWidget *parent)
     // 新建波形显示界面
     plot = new Plot;
     plot->show();
+
+    // 工具栏加"固件升级"（串口 IAP：App 收到 ota 复位 → Bootloader 收固件 → 校验后跳回 App）
+    QAction *actOta = ui->toolBar->addAction("固件升级");
+    actOta->setToolTip("通过串口 IAP 升级 STM32 固件（选择 .bin 文件）");
+    connect(actOta, &QAction::triggered, this, [this]() { startOtaUpgrade(); });
 
     qDebug()<<"start..."<<endl;
 }
@@ -457,6 +466,12 @@ void MainWindow::processRecvData(const QByteArray &data)
 //6 列全部能转成 double 才算有效帧：喂波形、存 CSV
 bool MainWindow::handleLine(const QByteArray &line)
 {
+    // 升级流程中（或等 Bootloader 时）串口上来的是 Bootloader 的文本行，交给 OTA 状态机
+    if (m_otaState != OTA_IDLE) {
+        handleOtaLine(QString::fromLatin1(line));
+        return true;
+    }
+
     if(showFramData){
         ui->plainTextEditFrameData->appendPlainText(QString::fromLatin1(line));
     }
@@ -588,4 +603,113 @@ void MainWindow::saveCsvFile(const QByteArray &line)
         *m_csvFileTextStream << QString::number(curRecvFrameNum * 0.02, 'f', 3)
                              << "," << QString::fromLatin1(line) << "\n";
     }
+}
+
+//======================= 串口 IAP 固件升级 =======================
+//
+// 协议（与 balance_car/bootloader/bootloader_main.c 对应，USART2 921600）：
+//   上位机 --"ota\n"------------------------> App：写升级标志 + NVIC_SystemReset 进 Bootloader
+//   Bootloader 循环发 "BOOT_READY\n"
+//   上位机 --"OTA_START <size> <crc32>\n"----> Bootloader：擦除 App 区 → 回 "OTA_READY\n"
+//   上位机发送固件原始字节（.bin）
+//   Bootloader 半字编程写 Flash 并算 CRC32：成功回 "OTA_OK\n" 跳 App；失败回 "OTA_ERR xxx\n"
+
+quint32 MainWindow::otaCrc32(const QByteArray &data)
+{
+    quint32 crc = 0xFFFFFFFFu;
+    for (int i = 0; i < data.size(); ++i) {
+        crc ^= (quint8)data.at(i);
+        for (int k = 0; k < 8; ++k)
+            crc = (crc >> 1) ^ (0xEDB88320u & (0u - (crc & 1u)));
+    }
+    return crc ^ 0xFFFFFFFFu;
+}
+
+void MainWindow::startOtaUpgrade()
+{
+    if (!serialPort->isOpen()) {
+        QMessageBox::warning(this, "固件升级", "请先打开串口（921600）再升级");
+        return;
+    }
+    if (m_otaState != OTA_IDLE) {
+        QMessageBox::information(this, "固件升级", "升级正在进行中");
+        return;
+    }
+    QString path = QFileDialog::getOpenFileName(this, "选择固件 .bin", "",
+                                                "固件文件 (*.bin);;所有文件 (*)");
+    if (path.isEmpty()) return;
+
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) {
+        QMessageBox::critical(this, "固件升级", "无法打开文件：" + path);
+        return;
+    }
+    m_otaData = f.readAll();
+    f.close();
+
+    if (m_otaData.size() < 8 || m_otaData.size() > 0xC000) {
+        QMessageBox::warning(this, "固件升级",
+            QString("固件大小非法：%1 字节\nApp 分区 48KB，.bin 应为 1~49152 字节").arg(m_otaData.size()));
+        m_otaData.clear();
+        return;
+    }
+
+    if (!m_otaTimer) {
+        m_otaTimer = new QTimer(this);
+        m_otaTimer->setSingleShot(true);
+        connect(m_otaTimer, &QTimer::timeout, this, [this]() {
+            if (m_otaState != OTA_IDLE)
+                otaFinish(false, "等待 Bootloader 响应超时");
+        });
+    }
+
+    m_otaState = OTA_WAIT_BOOT;
+    m_otaTimer->start(8000);
+    const quint32 crc = otaCrc32(m_otaData);
+    ui->plainTextEditRec->appendPlainText(
+        QString("[OTA] 请求进入 Bootloader：固件 %1 字节，CRC32=%2 (0x%3)")
+            .arg(m_otaData.size()).arg(crc).arg(crc, 8, 16, QChar('0')));
+    serialPort->write("ota\n");   // App 的 USART2 收到后置标志并复位
+}
+
+void MainWindow::handleOtaLine(const QString &line)
+{
+    const QString t = line.trimmed();
+    if (t.isEmpty()) return;
+    ui->plainTextEditRec->appendPlainText("[OTA] " + t);
+
+    if (t == "BOOT_READY") {
+        if (m_otaState == OTA_WAIT_BOOT) {
+            QByteArray cmd = QString("OTA_START %1 %2\n")
+                    .arg((quint32)m_otaData.size())
+                    .arg(otaCrc32(m_otaData)).toLatin1();
+            serialPort->write(cmd);
+            m_otaState = OTA_WAIT_READY;
+            m_otaTimer->start(8000);
+        }
+    } else if (t == "OTA_READY") {
+        if (m_otaState == OTA_WAIT_READY) {
+            m_otaState = OTA_WAIT_DONE;
+            m_otaTimer->start(20000);
+            serialPort->write(m_otaData);   // QSerialPort 内部缓冲，一次写完
+            ui->plainTextEditRec->appendPlainText(
+                QString("[OTA] 正在发送固件 %1 字节...").arg(m_otaData.size()));
+        }
+    } else if (t == "OTA_OK") {
+        if (m_otaState == OTA_WAIT_DONE)
+            otaFinish(true, "升级成功：CRC32 校验通过，正在启动新固件");
+    } else if (t.startsWith("OTA_ERR")) {
+        if (m_otaState != OTA_IDLE)
+            otaFinish(false, "升级失败：" + t);
+    }
+}
+
+void MainWindow::otaFinish(bool ok, const QString &msg)
+{
+    if (m_otaTimer) m_otaTimer->stop();
+    m_otaState = OTA_IDLE;
+    m_otaData.clear();
+    ui->plainTextEditRec->appendPlainText("[OTA] " + msg);
+    if (ok) QMessageBox::information(this, "固件升级", msg);
+    else    QMessageBox::warning(this, "固件升级", msg);
 }

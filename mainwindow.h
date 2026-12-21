@@ -57,8 +57,20 @@ private:
     void processRecvData(const QByteArray &data);                       //按 '\n' 切行并分发
     bool handleLine(const QByteArray &line);                            //解析一行 6 列 CSV，成功返回 true
 
+    // ---- 串口 IAP 固件升级（与 Bootloader 的文本协议）----
+    enum OtaState { OTA_IDLE = 0, OTA_WAIT_BOOT, OTA_WAIT_READY, OTA_WAIT_DONE };
+    void startOtaUpgrade();                          //工具栏"固件升级"：选 .bin 并发起升级
+    void handleOtaLine(const QString &line);         //解析 Bootloader 文本行（BOOT_READY/OTA_OK...）
+    void otaFinish(bool ok, const QString &msg);
+    static quint32 otaCrc32(const QByteArray &data); //CRC32，与 Bootloader 端一致
+
 private:
     Ui::MainWindow *ui;
+
+    // 固件升级状态机
+    OtaState m_otaState = OTA_IDLE;
+    QByteArray m_otaData;
+    QTimer *m_otaTimer = nullptr;
 
     //-----------------------
     QSerialPort *serialPort;

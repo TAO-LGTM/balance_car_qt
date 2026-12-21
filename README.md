@@ -18,6 +18,7 @@
   - 曲线显隐/加粗/颜色/线型、滚轮缩放、拖拽、波形截图 PNG
 - **CSV 录制**：工具栏「保存数据」开关，打开串口时按行写入 `t_s` + 6 列，带表头，`t_s` 按 20ms/帧推算
 - **仿真数据源**：无需接板子，「仿真」页勾选启动发送即定时生成 6 列正弦 CSV，走与串口完全相同的解析流水线
+- **固件升级（串口 IAP）**：工具栏「固件升级」选 `.bin` → 发 `ota` 请求进 Bootloader → 收 `BOOT_READY` 发 `OTA_START <size> <crc32>` → 收 `OTA_READY` 发固件字节 → 显示 `OTA_OK` / `OTA_ERR`。OTA 状态机接管升级期间的文本行，CRC32 与 Bootloader 一致，三步超时定时器；协议见 `balance_car/bootloader/bootloader_main.c`
 - **命令行自测**：`BCM_SIM=1 ./BalanceCarMonitor.exe` 自动喂 2.5s 仿真帧、把主窗口和波形窗口截图保存为 `bcm_sim_*.png` 后退出
 
 ## 遥测协议（来自 `balance_car` 固件 USART2，921600，每 20ms 一帧）
@@ -55,6 +56,7 @@ docs/preview.png    界面截图
 - X 轴跟随滚动从第 0 帧开始显示；波形截图文件名带时间戳
 - CSV 录制增加表头与 `t_s` 列；仿真改为走同一解析流水线的 CSV 数据
 - 修复 `plot.ui` 中原 promoted widget 的 include 路径（`qcustomplot/qcustomplot.h` → `qcustomplot.h`）
+- 新增「固件升级」（串口 IAP）功能：工具栏动作 + OTA 状态机 + CRC32 + 超时定时器（`mainwindow.cpp` 的 `startOtaUpgrade` / `handleOtaLine` / `otaCrc32` / `otaFinish`）
 
 ## 许可
 
